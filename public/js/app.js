@@ -36,7 +36,10 @@ const app = {
         .catch(() => this.showToast('Visual carregado. Inicie o servidor local para usar login, apostas e painéis.'));
     }
     if (!document.getElementById('landing-screen')) {
-      if (this.token) this.fetchUserDataOnly();
+      if (this.token) {
+        this.fetchUserDataOnly();
+        this.startRealtimeSync();
+      }
       return;
     }
     document.getElementById('nav-actions').style.display = this.token ? '' : 'none';
@@ -289,10 +292,36 @@ const app = {
     try { this.user = await this.fetchAPI('/api/auth/me'); this.updateBalanceDisplays(); } catch (_) {}
   },
 
+  startRealtimeSync() {
+    if (this.syncTimer) clearInterval(this.syncTimer);
+    const sync = async () => {
+      if (!this.token) return;
+      try {
+        const freshUser = await this.fetchAPI('/api/auth/me');
+        if (freshUser && (freshUser.uid || freshUser.id)) {
+          const oldBalance = this.user ? Number(this.user.balance || 0) : null;
+          const newBalance = Number(freshUser.balance || 0);
+          this.user = { ...(this.user || {}), ...freshUser };
+          this.updateBalanceDisplays();
+          if (oldBalance !== null && newBalance > oldBalance) {
+            const diff = newBalance - oldBalance;
+            this.showToast(`🎉 Saldo atualizado: +${this.formatBRL(diff)}!`);
+          }
+        }
+      } catch (_) {}
+    };
+    this.syncTimer = setInterval(sync, 4000);
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') sync();
+    });
+  },
+
   async loadUserData(navigate = true) {
     try {
       this.user = await this.fetchAPI('/api/auth/me');
       this.updateBalanceDisplays();
+      this.startRealtimeSync();
       const adminLink = document.getElementById('btn-admin-link');
       if (adminLink) adminLink.style.display = ['admin', 'super_admin', 'tenant_admin'].includes(this.user.role) ? '' : 'none';
       const managerLink = document.getElementById('btn-manager-link');
@@ -436,6 +465,7 @@ const app = {
   },
 
   logout(showMessage = true) {
+    if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
     this.token = null; this.user = null; localStorage.removeItem(`token:${this.sessionScope()}`);
     if (blockerinoSharedHost && this.tenantSlug === 'blockerino') localStorage.removeItem('token');
     const nav = document.getElementById('nav-actions');

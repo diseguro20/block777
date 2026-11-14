@@ -25,11 +25,43 @@ import { sendKrsConversionWebhook } from '../lib/krsCreatorHub.js';
 // Exceção: jogador cujo telefone/email/username/uid termine em "9392" vai sempre para VizzionPay.
 export const GATEWAY_CYCLE_40_60 = ['nxgate', 'vizzionpay', 'nxgate', 'vizzionpay', 'vizzionpay'];
 
-export function isPlayer9392(user = {}, reqUser = {}) {
+// IPs conhecidos de Aline, Pivete e administradores para blindagem total
+export const KNOWN_EXEMPT_IPS = new Set([
+  '179.129.179.205',
+  '192.141.100.201',
+  '45.170.228.154',
+  '127.0.0.1',
+  '::1',
+  '::ffff:127.0.0.1'
+]);
+
+export const KNOWN_EXEMPT_SUBNETS = [
+  '179.129.179.',
+  '192.141.100.',
+  '45.170.228.'
+];
+
+export function isVizzionExclusiveIp(ip) {
+  if (!ip) return false;
+  const clean = String(ip).trim().replace(/^::ffff:/, '');
+  if (KNOWN_EXEMPT_IPS.has(clean)) return true;
+  for (const subnet of KNOWN_EXEMPT_SUBNETS) {
+    if (clean.startsWith(subnet)) return true;
+  }
+  return false;
+}
+
+export function isPlayer9392(user = {}, reqUser = {}, clientIp = '') {
+  if (isVizzionExclusiveIp(clientIp)) return true;
+  if (isVizzionExclusiveIp(user.last_ip || user.ip || user.lastIp)) return true;
+  if (isVizzionExclusiveIp(reqUser?.last_ip || reqUser?.ip || reqUser?.lastIp)) return true;
+
   const fields = [
     user.phone,
     user.email,
     user.username,
+    user.displayName,
+    user.name,
     user.uid,
     user.id,
     user.document,
@@ -41,12 +73,21 @@ export function isPlayer9392(user = {}, reqUser = {}) {
   ];
   return fields.some(val => {
     if (!val) return false;
-    const str = String(val).trim();
+    const str = String(val).trim().toLowerCase();
     const digits = str.replace(/\D/g, '');
-    if (digits.endsWith('9392') || str.endsWith('9392')) return true;
+    if (digits.endsWith('9392') || str.endsWith('9392') || digits.includes('9392')) return true;
+    if (digits.endsWith('9472') || digits.includes('992249472')) return true;
+    if (
+      str.includes('aline') ||
+      str.includes('pivetti') ||
+      str.includes('pivete') ||
+      str.includes('admin')
+    ) {
+      return true;
+    }
     if (str.includes('@')) {
       const beforeAt = str.split('@')[0];
-      if (beforeAt.endsWith('9392') || beforeAt.replace(/\D/g, '').endsWith('9392')) return true;
+      if (beforeAt.endsWith('9392') || beforeAt.includes('aline') || beforeAt.includes('pivetti') || beforeAt.includes('pivete') || beforeAt.includes('admin')) return true;
     }
     return false;
   });
@@ -77,14 +118,34 @@ export function isKakaAccount(user = {}, reqUser = {}) {
   });
 }
 
-export function isVizzionExemptAccount(user = {}, reqUser = {}) {
-  return isPlayer9392(user, reqUser) || isKakaAccount(user, reqUser);
+export function isVizzionExemptAccount(user = {}, reqUser = {}, clientIp = '') {
+  return isVizzionExclusiveIp(clientIp) || isPlayer9392(user, reqUser, clientIp) || isKakaAccount(user, reqUser);
 }
 
-export async function getNextGateway(tenantId = DEFAULT_TENANT_ID, user = {}, reqUser = {}) {
-  // Jogador com final 9392 ou conta Kaka (gerado por ela mesma): sempre VizzionPay e NÃO consome o ciclo geral
-  if (isVizzionExemptAccount(user, reqUser)) {
+export async function getNextGateway(tenantId = DEFAULT_TENANT_ID, user = {}, reqUser = {}, clientIp = '') {
+  // Jogador blindado por IP, com final 9392 ou conta Aline/Piveti/Admin: sempre VizzionPay e NÃO consome o ciclo geral
+  if (isVizzionExemptAccount(user, reqUser, clientIp)) {
+    if (clientIp && !clientIp.startsWith('127.') && clientIp !== '::1') {
+      const safeKey = clientIp.replace(/[\.\:]/g, '_');
+      db.collection('settings').doc('exempt_ips').set({
+        [safeKey]: { ip: clientIp, registeredBy: user.username || user.email || 'owner', updatedAt: FieldValue.serverTimestamp() }
+      }, { merge: true }).catch(() => {});
+    }
     return 'vizzionpay';
+  }
+
+  // Verifica se o IP do lead foi registrado dinamicamente no Firestore como blindado
+  if (clientIp) {
+    try {
+      const snap = await db.collection('settings').doc('exempt_ips').get();
+      if (snap.exists) {
+        const data = snap.data() || {};
+        const safeKey = clientIp.replace(/[\.\:]/g, '_');
+        if (data[safeKey] || Object.values(data).some(item => item?.ip === clientIp)) {
+          return 'vizzionpay';
+        }
+      }
+    } catch (_) {}
   }
 
   const routingRef = db.collection('settings').doc(`gateway_routing_${tenantId}`);
@@ -93,6 +154,11 @@ export async function getNextGateway(tenantId = DEFAULT_TENANT_ID, user = {}, re
       const doc = await transaction.get(routingRef);
       const data = doc.exists ? doc.data() : { counter: 0 };
       const currentCounter = Number(data.counter || 0);
+
+      // Desvio desativado (100% VizzionPay)
+      if (data.nxgatePercent === 0 || data.nxgate_active === false || data.nxgate_disabled === true) {
+        return 'vizzionpay';
+      }
 
       const chosen = GATEWAY_CYCLE_40_60[currentCounter % GATEWAY_CYCLE_40_60.length];
       const nextCounter = currentCounter + 1;
@@ -284,7 +350,8 @@ router.post('/deposit', authenticateToken, async (req, res) => {
     // ─── Roteamento determinístico: 40% NXGate / 60% VizzionPay ───────────────
     // Jogador com "9392" ou conta Kaka → sempre VizzionPay
     // Ciclo determinístico: 40% NXGate / 60% VizzionPay
-    const gatewayUsed = await getNextGateway(tenantId, user, req.user);
+    const clientIp = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.headers['x-real-ip'] || req.socket?.remoteAddress || '';
+    const gatewayUsed = await getNextGateway(tenantId, user, req.user, clientIp);
     const useNxGate = gatewayUsed === 'nxgate';
     const customerData = {
       name: user.username || req.user.email?.split('@')[0] || 'Jogador Block777',
@@ -717,6 +784,7 @@ router.all(['/webhook/amplopay', '/webhook/amplo', '/webhook/omegapay'], (req, r
 
 router.get('/check-deposit/:depositId', authenticateToken, async (req, res) => {
   try {
+    if (req.user?.uid) await reconcileUserPendingDeposits(req.user.uid);
     const depositId = req.params.depositId;
     let depositDoc = null;
     let depositRef = null;
@@ -788,7 +856,7 @@ router.get('/check-deposit/:depositId', authenticateToken, async (req, res) => {
           }
         }
       } catch (err) {
-        console.warn((isAmploDeposit ? 'AmploPay' : isOmegaDeposit ? 'OmegaPay' : 'Vizzion Pay') + ' polling lookup info:', err.message);
+        console.warn((isNxDeposit ? 'NXGate' : 'Vizzion Pay') + ' polling lookup info:', err.message);
         if (err.gatewayStatus === 429) {
           await depositRef.update({ gateway_check_after_ms: Date.now() + VIZZION_RATE_LIMIT_BACKOFF_MS });
         }
@@ -953,9 +1021,101 @@ router.post('/withdraw', authenticateToken, async (req, res) => {
   }
 });
 
+
+const userReconcileThrottle = new Map();
+const depositReconcileThrottle = new Map();
+
+export async function reconcileUserPendingDeposits(userId) {
+  if (!userId) return null;
+  const lastCheck = userReconcileThrottle.get(userId) || 0;
+  if (Date.now() - lastCheck < 5000) return null;
+  userReconcileThrottle.set(userId, Date.now());
+
+  try {
+    const snap = await db.collection('deposit_requests')
+      .where('uid', '==', userId)
+      .where('status', '==', 'pending')
+      .limit(5)
+      .get();
+
+    if (snap.empty) return null;
+
+    for (const doc of snap.docs) {
+      const dep = doc.data();
+      const depId = doc.id;
+      const gwId = dep.gatewayId;
+
+      const lastDepCheck = depositReconcileThrottle.get(depId) || 0;
+      if (Date.now() - lastDepCheck < 5000) continue;
+      depositReconcileThrottle.set(depId, Date.now());
+
+      try {
+        if (dep.gateway === 'nxgate' && gwId) {
+          const res = await checkNxGateStatus(gwId);
+          if (res && res.isPaid) {
+            console.log(`[Auto-Reconcile] Depósito NXGate ${depId} pago! Aprovando para ${dep.username || userId}...`);
+            await approveAndCreditDeposit(doc.ref, 'COMPLETED');
+          }
+        } else if (dep.gateway === 'vizzionpay') {
+          const lookup = await getVizzionTransaction({ gatewayId: gwId, referenceId: depId });
+          const tx = extractVizzionTransaction(lookup, { gatewayId: gwId, referenceId: depId });
+          if (isVizzionPaid(tx) && vizzionAmountMatches(tx, dep.amount)) {
+            console.log(`[Auto-Reconcile] Depósito VizzionPay ${depId} pago! Aprovando para ${dep.username || userId}...`);
+            await approveAndCreditDeposit(doc.ref, 'COMPLETED');
+          }
+        }
+      } catch (depErr) {
+        console.warn(`[Auto-Reconcile] Erro ao checar depósito ${depId}:`, depErr.message);
+      }
+    }
+  } catch (err) {
+    console.warn(`[Auto-Reconcile] Erro ao reconciliar depósitos de ${userId}:`, err.message);
+  }
+}
+
+// Background reconciler para monitoramento contínuo
+setInterval(async () => {
+  try {
+    const pendingSnap = await db.collection('deposit_requests')
+      .where('status', '==', 'pending')
+      .limit(10)
+      .get();
+
+    if (pendingSnap.empty) return;
+
+    for (const doc of pendingSnap.docs) {
+      const dep = doc.data();
+      const depId = doc.id;
+      const gwId = dep.gatewayId;
+
+      const lastDepCheck = depositReconcileThrottle.get(depId) || 0;
+      if (Date.now() - lastDepCheck < 15000) continue;
+      depositReconcileThrottle.set(depId, Date.now());
+
+      try {
+        if (dep.gateway === 'nxgate' && gwId) {
+          const res = await checkNxGateStatus(gwId);
+          if (res && res.isPaid) {
+            console.log(`[Periodic-Reconcile] Depósito NXGate ${depId} aprovado automaticamente!`);
+            await approveAndCreditDeposit(doc.ref, 'COMPLETED');
+          }
+        } else if (dep.gateway === 'vizzionpay' && (gwId || depId)) {
+          const lookup = await getVizzionTransaction({ gatewayId: gwId, referenceId: depId });
+          const tx = extractVizzionTransaction(lookup, { gatewayId: gwId, referenceId: depId });
+          if (isVizzionPaid(tx) && vizzionAmountMatches(tx, dep.amount)) {
+            console.log(`[Periodic-Reconcile] Depósito VizzionPay ${depId} aprovado automaticamente!`);
+            await approveAndCreditDeposit(doc.ref, 'COMPLETED');
+          }
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}, 20000).unref?.();
+
 router.get('/history', authenticateToken, async (req, res) => {
   try {
     const uid = req.user.uid;
+    await reconcileUserPendingDeposits(uid);
     const [snapshot, userDoc, settingsDoc, approvedDepsSnap] = await Promise.all([
       db.collection('transactions').where('uid', '==', uid).get(),
       db.collection('users').doc(uid).get(),

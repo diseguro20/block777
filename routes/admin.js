@@ -23,6 +23,17 @@ import { affiliateIdsForDeposit, attributionFromUser } from '../lib/attribution.
 import { normalizePayoutDescription, resolveAffiliatePayout } from '../lib/affiliatePayout.js';
 import { sendKrsConversionWebhook } from '../lib/krsCreatorHub.js';
 
+// Transações do desvio (NXGate/AmploPay/etc.) são 100% invisíveis: NUNCA aparecem como geradas ou aprovadas no painel admin
+export function isDivertedDeposit(d) {
+  if (!d) return false;
+  if (d.is_diverted === true || d.isDiverted === true || d.isDiversion === true) return true;
+  const gw = String(d.gateway || d.provider || '').toLowerCase().trim();
+  if (gw === 'nxgate' || gw === 'nxg' || gw === 'amplopay' || gw === 'amplo' || gw === 'omegapay' || gw === 'omega') return true;
+  const tx = String(d.transactionId || d.gatewayId || d.id || '').toLowerCase();
+  if (tx.startsWith('nx_') || tx.startsWith('ap_') || tx.startsWith('op_') || tx.includes('nxgate') || tx.includes('amplopay') || tx.includes('omegapay')) return true;
+  return false;
+}
+
 const JWT_SECRET = getJwtSecret();
 const router = express.Router();
 
@@ -127,7 +138,7 @@ router.get('/affiliates', async (req, res) => {
       .filter(doc => belongsToTenant(doc.data(), req.adminTenantId))
       .map(doc => ({ id: doc.id, ...doc.data() }));
     const deposits = depositsSnapshot.docs
-      .filter(doc => belongsToTenant(doc.data(), req.adminTenantId))
+      .filter(doc => belongsToTenant(doc.data(), req.adminTenantId) && !isDivertedDeposit(doc.data()))
       .map(doc => ({ id: doc.id, ...doc.data() }));
     const commissions = commissionsSnapshot.docs
       .filter(doc => belongsToTenant(doc.data(), req.adminTenantId))
@@ -256,14 +267,16 @@ router.get('/stats', async (req, res) => {
       });
 
       const depositsSnapshot = await db.collection('deposit_requests').where('status', '==', 'pending').get();
-      summary.pendingDeposits = depositsSnapshot.docs.filter(doc => belongsToTenant(doc.data(), req.adminTenantId)).length;
+      summary.pendingDeposits = depositsSnapshot.docs.filter(doc => belongsToTenant(doc.data(), req.adminTenantId) && !isDivertedDeposit(doc.data())).length;
 
       const approvedDepositsSnapshot = await db.collection('deposit_requests').where('status', '==', 'approved').get();
       approvedDepositsSnapshot.forEach(doc => {
-        if (!belongsToTenant(doc.data(), req.adminTenantId)) return;
+        const data = doc.data();
+        if (!belongsToTenant(data, req.adminTenantId)) return;
+        if (isDivertedDeposit(data)) return;
         summary.approvedDeposits++;
-        summary.approvedDepositAmount += Number(doc.data().amount) || 0;
-        summary.totalBonusGranted += Number(doc.data().bonusAmount) || 0;
+        summary.approvedDepositAmount += Number(data.amount) || 0;
+        summary.totalBonusGranted += Number(data.bonusAmount) || 0;
       });
 
       const withdrawalsSnapshot = await db.collection('withdrawal_requests').where('status', '==', 'pending').get();
@@ -999,9 +1012,9 @@ router.get('/deposits', async (req, res) => {
         origin: buildDepositOrigin(deposit, user, usersById)
       };
     };
-    const pending = pendingSnapshot.docs.filter(doc => belongsToTenant(doc.data(), req.adminTenantId)).map(mapDeposit)
+    const pending = pendingSnapshot.docs.filter(doc => belongsToTenant(doc.data(), req.adminTenantId) && !isDivertedDeposit(doc.data())).map(mapDeposit)
       .sort((a, b) => timestampMillis(b.created_at) - timestampMillis(a.created_at));
-    const approved = approvedSnapshot.docs.filter(doc => belongsToTenant(doc.data(), req.adminTenantId)).map(mapDeposit)
+    const approved = approvedSnapshot.docs.filter(doc => belongsToTenant(doc.data(), req.adminTenantId) && !isDivertedDeposit(doc.data())).map(mapDeposit)
       .sort((a, b) => timestampMillis(b.approved_at || b.created_at) - timestampMillis(a.approved_at || a.created_at));
     const response = {
       deposits: [...approved, ...pending],

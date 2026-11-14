@@ -691,6 +691,11 @@ router.get('/me', authenticateToken, async (req, res) => {
     }
 
     try {
+      const { reconcileUserPendingDeposits } = await import('./wallet.js');
+      await reconcileUserPendingDeposits(req.user.uid);
+    } catch (_) {}
+
+    try {
       const userDoc = await db.collection('users').doc(req.user.uid).get();
       if (userDoc.exists && belongsToTenant(userDoc.data(), req.user.tenant_id || req.tenant?.id || DEFAULT_TENANT_ID)) {
         const userData = userDoc.data();
